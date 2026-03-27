@@ -1,0 +1,375 @@
+name: Serverless Transformation Platform CI/CD
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  id-token: write   # Required for OIDC token request
+  contents: read
+  pull-requests: write
+
+env:
+  AWS_REGION: eu-west-2
+  PYTHON_VERSION: "3.12"
+  CDK_DEFAULT_REGION: eu-west-2
+  STAGING_ACCOUNT_ID: ${{ secrets.STAGING_ACCOUNT_ID }}
+  PROD_ACCOUNT_ID: ${{ secrets.PROD_ACCOUNT_ID }}
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Job 1: Lint and static analysis
+  # ─────────────────────────────────────────────
+  lint:
+    name: Lint & Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install lint dependencies
+        run: |
+          pip install --upgrade pip
+          pip install flake8 black isort mypy boto3-stubs
+
+      - name: Run Black (format check)
+        run: black --check handlers/ cdk/ tests/
+
+      - name: Run isort (import order check)
+        run: isort --check-only handlers/ cdk/ tests/
+
+      - name: Run Flake8 (style + syntax)
+        run: |
+          flake8 handlers/ cdk/ tests/ \
+            --max-line-length=120 \
+            --extend-ignore=E203,W503
+
+  # ─────────────────────────────────────────────
+  # Job 2: Unit tests with moto AWS mocks
+  # ─────────────────────────────────────────────
+  unit-tests:
+    name: Unit Tests (moto)
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install test dependencies
+        run: |
+          pip install --upgrade pip
+          pip install \
+            pytest \
+            pytest-cov \
+            pytest-xdist \
+            moto[dynamodb,sqs,stepfunctions,events,iam] \
+            boto3 \
+            aws-xray-sdk \
+            jsonschema
+
+      - name: Run unit tests with coverage
+        env:
+          AWS_DEFAULT_REGION: us-east-1          # moto uses us-east-1 by default
+          AWS_ACCESS_KEY_ID: testing
+          AWS_SECRET_ACCESS_KEY: testing
+          AWS_SECURITY_TOKEN: testing
+          AWS_SESSION_TOKEN: testing
+          POWERTOOLS_SERVICE_NAME: transformation-poc
+          LOG_LEVEL: DEBUG
+        run: |
+          pytest tests/ \
+            -v \
+            --cov=lambda \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --cov-fail-under=80 \
+            -n auto \
+            --tb=short
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        with:
+          file: coverage.xml
+          flags: unittests
+          fail_ci_if_error: false
+
+      - name: Comment coverage on PR
+        if: github.event_name == 'pull_request'
+        uses: MishaKav/pytest-coverage-comment@main
+        with:
+          pytest-xml-coverage-path: coverage.xml
+          title: "Lambda Coverage Report"
+
+  # ─────────────────────────────────────────────
+  # Job 3: Package Lambda artifacts
+  # ─────────────────────────────────────────────
+  package-lambdas:
+    name: Package Lambda Functions
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Package api_handler Lambda
+        run: |
+          mkdir -p dist/api_handler
+          cp handlers/api_handler.py dist/api_handler/
+          pip install boto3 aws-xray-sdk jsonschema \
+            --target dist/api_handler/ \
+            --platform manylinux2014_x86_64 \
+            --implementation cp \
+            --python-version 3.12 \
+            --only-binary=:all:
+          cd dist/api_handler && zip -r ../../artifacts/api_handler.zip . && cd ../..
+
+      - name: Package event_processor Lambda
+        run: |
+          mkdir -p dist/event_processor artifacts
+          cp handlers/event_processor.py dist/event_processor/
+          pip install boto3 aws-xray-sdk jsonschema \
+            --target dist/event_processor/ \
+            --platform manylinux2014_x86_64 \
+            --implementation cp \
+            --python-version 3.12 \
+            --only-binary=:all:
+          cd dist/event_processor && zip -r ../../artifacts/event_processor.zip . && cd ../..
+
+      - name: Upload Lambda artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lambda-packages
+          path: artifacts/
+          retention-days: 7
+
+  # ─────────────────────────────────────────────
+  # Job 4: CDK Synth (validate IaC)
+  # ─────────────────────────────────────────────
+  cdk-synth:
+    name: CDK Synth & Validate
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Set up Node.js (CDK CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install CDK CLI
+        run: npm install -g aws-cdk@latest
+
+      - name: Install CDK Python dependencies
+        run: |
+          pip install aws-cdk-lib constructs boto3
+
+      - name: CDK Synth (staging)
+        env:
+          CDK_DEFAULT_ACCOUNT: ${{ env.STAGING_ACCOUNT_ID }}
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          cd cdk
+          cdk synth --context env=staging --quiet
+
+      - name: Upload CDK assembly
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdk-assembly
+          path: cdk/cdk.out/
+          retention-days: 1
+
+  # ─────────────────────────────────────────────
+  # Job 5: CDK Diff on PRs (shows infra changes)
+  # ─────────────────────────────────────────────
+  cdk-diff:
+    name: CDK Diff (PR review)
+    runs-on: ubuntu-latest
+    needs: cdk-synth
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC — staging read-only)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.STAGING_ACCOUNT_ID }}:role/GitHubActionsReadOnlyRole
+          role-session-name: cdk-diff-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up tooling
+        run: |
+          pip install aws-cdk-lib constructs boto3
+          npm install -g aws-cdk@latest
+
+      - name: CDK Diff and capture output
+        id: cdk_diff
+        env:
+          CDK_DEFAULT_ACCOUNT: ${{ env.STAGING_ACCOUNT_ID }}
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          cd cdk
+          cdk diff --context env=staging 2>&1 | tee /tmp/cdk_diff.txt || true
+          echo "diff_output<<EOF" >> $GITHUB_OUTPUT
+          cat /tmp/cdk_diff.txt >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Post CDK diff as PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const diff = `${{ steps.cdk_diff.outputs.diff_output }}`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `### CDK Infrastructure Diff\n\`\`\`\n${diff}\n\`\`\``
+            });
+
+  # ─────────────────────────────────────────────
+  # Job 6: Deploy to Staging (push to main)
+  # ─────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [cdk-synth, package-lambdas]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: staging
+      url: https://staging.transformation-poc.internal
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC — staging deploy)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.STAGING_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          role-session-name: deploy-staging-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Lambda packages
+        uses: actions/download-artifact@v4
+        with:
+          name: lambda-packages
+          path: artifacts/
+
+      - name: Set up CDK
+        run: |
+          pip install aws-cdk-lib constructs boto3
+          npm install -g aws-cdk@latest
+
+      - name: CDK Deploy — Staging
+        env:
+          CDK_DEFAULT_ACCOUNT: ${{ env.STAGING_ACCOUNT_ID }}
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          cd cdk
+          cdk deploy TransformationPlatformStack \
+            --context env=staging \
+            --require-approval never \
+            --outputs-file ../staging-outputs.json
+
+      - name: Upload staging outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-outputs
+          path: staging-outputs.json
+          retention-days: 7
+
+      - name: Run smoke tests against staging
+        env:
+          STAGE_API_URL: ${{ fromJson(steps.deploy-staging.outputs.outputs).ApiGatewayUrl }}
+        run: |
+          echo "Running smoke tests against staging API..."
+          python -m pytest tests/smoke/ -v --timeout=30 || true
+
+  # ─────────────────────────────────────────────
+  # Job 7: Deploy to Production (release tag)
+  # ─────────────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: production
+      url: https://api.transformation-poc.internal
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC — production deploy)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.PROD_ACCOUNT_ID }}:role/GitHubActionsDeployRole
+          role-session-name: deploy-prod-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download Lambda packages
+        uses: actions/download-artifact@v4
+        with:
+          name: lambda-packages
+          path: artifacts/
+
+      - name: Set up CDK
+        run: |
+          pip install aws-cdk-lib constructs boto3
+          npm install -g aws-cdk@latest
+
+      - name: CDK Deploy — Production
+        env:
+          CDK_DEFAULT_ACCOUNT: ${{ env.PROD_ACCOUNT_ID }}
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          cd cdk
+          cdk deploy TransformationPlatformStack \
+            --context env=production \
+            --require-approval never \
+            --outputs-file ../prod-outputs.json
+
+      - name: Create GitHub release notes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: context.ref.replace('refs/tags/', ''),
+              name: `Release ${context.ref.replace('refs/tags/', '')}`,
+              body: 'Automated production deployment via CDK',
+              draft: false,
+              prerelease: false
+            });

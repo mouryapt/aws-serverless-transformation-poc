@@ -1,0 +1,397 @@
+{
+  "Comment": "Transformation Platform Workflow — orchestrates validate, transform, persist, notify steps with full retry and error handling",
+  "StartAt": "ValidateInput",
+  "States": {
+    "ValidateInput": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidateLambdaArn}",
+        "Payload": {
+          "transformation_id.$": "$.transformation_id",
+          "source_system.$": "$.source_system",
+          "transformation_type.$": "$.transformation_type",
+          "payload.$": "$.payload",
+          "processing_started_at.$": "$.processing_started_at"
+        }
+      },
+      "ResultPath": "$.validation_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ValidationError"],
+          "Next": "HandleValidationFailure",
+          "ResultPath": "$.error"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleUnrecoverableError",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "RouteByTransformationType"
+    },
+
+    "RouteByTransformationType": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.transformation_type",
+          "StringEquals": "ETL",
+          "Next": "ExecuteETLTransformation"
+        },
+        {
+          "Variable": "$.transformation_type",
+          "StringEquals": "MIGRATION",
+          "Next": "ExecuteMigrationTransformation"
+        },
+        {
+          "Variable": "$.transformation_type",
+          "StringEquals": "ENRICHMENT",
+          "Next": "ExecuteEnrichmentTransformation"
+        },
+        {
+          "Variable": "$.transformation_type",
+          "StringEquals": "AGGREGATION",
+          "Next": "ExecuteAggregationTransformation"
+        },
+        {
+          "Variable": "$.transformation_type",
+          "StringEquals": "SYNC",
+          "Next": "ExecuteSyncTransformation"
+        }
+      ],
+      "Default": "HandleUnsupportedType"
+    },
+
+    "ExecuteETLTransformation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TransformLambdaArn}",
+        "Payload": {
+          "mode": "ETL",
+          "transformation_id.$": "$.transformation_id",
+          "payload.$": "$.payload"
+        }
+      },
+      "ResultPath": "$.transform_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["TransientError", "Lambda.ServiceException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleTransformationFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "PersistResult"
+    },
+
+    "ExecuteMigrationTransformation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TransformLambdaArn}",
+        "Payload": {
+          "mode": "MIGRATION",
+          "transformation_id.$": "$.transformation_id",
+          "payload.$": "$.payload"
+        }
+      },
+      "ResultPath": "$.transform_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["TransientError", "Lambda.ServiceException"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 5,
+          "BackoffRate": 1.5,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleTransformationFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "PersistResult"
+    },
+
+    "ExecuteEnrichmentTransformation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TransformLambdaArn}",
+        "Payload": {
+          "mode": "ENRICHMENT",
+          "transformation_id.$": "$.transformation_id",
+          "payload.$": "$.payload"
+        }
+      },
+      "ResultPath": "$.transform_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["TransientError", "Lambda.ServiceException"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleTransformationFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "PersistResult"
+    },
+
+    "ExecuteAggregationTransformation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TransformLambdaArn}",
+        "Payload": {
+          "mode": "AGGREGATION",
+          "transformation_id.$": "$.transformation_id",
+          "payload.$": "$.payload"
+        }
+      },
+      "ResultPath": "$.transform_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["TransientError", "Lambda.ServiceException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 4,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleTransformationFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "PersistResult"
+    },
+
+    "ExecuteSyncTransformation": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TransformLambdaArn}",
+        "Payload": {
+          "mode": "SYNC",
+          "transformation_id.$": "$.transformation_id",
+          "payload.$": "$.payload"
+        }
+      },
+      "ResultPath": "$.transform_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["TransientError", "Lambda.ServiceException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleTransformationFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "PersistResult"
+    },
+
+    "PersistResult": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${PersistLambdaArn}",
+        "Payload": {
+          "transformation_id.$": "$.transformation_id",
+          "transform_result.$": "$.transform_result",
+          "transformation_type.$": "$.transformation_type"
+        }
+      },
+      "ResultPath": "$.persist_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "DynamoDB.ProvisionedThroughputExceededException"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 5,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandlePersistenceFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "NotifyDownstream"
+    },
+
+    "NotifyDownstream": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": {
+        "Entries": [
+          {
+            "Source": "transformation.workflow",
+            "DetailType": "TransformationCompleted",
+            "EventBusName": "${EventBusName}",
+            "Detail": {
+              "transformation_id.$": "$.transformation_id",
+              "transformation_type.$": "$.transformation_type",
+              "status": "COMPLETED",
+              "persist_result.$": "$.persist_result"
+            }
+          }
+        ]
+      },
+      "ResultPath": "$.notify_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "WorkflowSucceededWithNotifyWarning",
+          "ResultPath": "$.notify_error"
+        }
+      ],
+      "Next": "WorkflowSucceeded"
+    },
+
+    "WorkflowSucceeded": {
+      "Type": "Succeed",
+      "Comment": "Transformation completed successfully — result persisted and downstream notified"
+    },
+
+    "WorkflowSucceededWithNotifyWarning": {
+      "Type": "Succeed",
+      "Comment": "Transformation completed and persisted but downstream notification failed — non-fatal"
+    },
+
+    "HandleValidationFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FailureHandlerLambdaArn}",
+        "Payload": {
+          "failure_type": "VALIDATION_FAILURE",
+          "transformation_id.$": "$.transformation_id",
+          "error.$": "$.error"
+        }
+      },
+      "ResultPath": "$.failure_result",
+      "Next": "WorkflowFailedValidation"
+    },
+
+    "WorkflowFailedValidation": {
+      "Type": "Fail",
+      "Error": "ValidationError",
+      "Cause": "Input failed schema validation"
+    },
+
+    "HandleTransformationFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FailureHandlerLambdaArn}",
+        "Payload": {
+          "failure_type": "TRANSFORMATION_FAILURE",
+          "transformation_id.$": "$.transformation_id",
+          "error.$": "$.error"
+        }
+      },
+      "ResultPath": "$.failure_result",
+      "Next": "WorkflowFailedTransformation"
+    },
+
+    "WorkflowFailedTransformation": {
+      "Type": "Fail",
+      "Error": "TransformationError",
+      "Cause": "Transformation Lambda failed after max retries"
+    },
+
+    "HandlePersistenceFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FailureHandlerLambdaArn}",
+        "Payload": {
+          "failure_type": "PERSISTENCE_FAILURE",
+          "transformation_id.$": "$.transformation_id",
+          "error.$": "$.error"
+        }
+      },
+      "ResultPath": "$.failure_result",
+      "Next": "WorkflowFailedPersistence"
+    },
+
+    "WorkflowFailedPersistence": {
+      "Type": "Fail",
+      "Error": "PersistenceError",
+      "Cause": "Failed to persist transformation result to DynamoDB"
+    },
+
+    "HandleUnsupportedType": {
+      "Type": "Fail",
+      "Error": "UnsupportedTransformationType",
+      "Cause": "The transformation_type field contains an unrecognised value"
+    },
+
+    "HandleUnrecoverableError": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FailureHandlerLambdaArn}",
+        "Payload": {
+          "failure_type": "UNRECOVERABLE_ERROR",
+          "transformation_id.$": "$.transformation_id",
+          "error.$": "$.error"
+        }
+      },
+      "ResultPath": "$.failure_result",
+      "Next": "WorkflowFailedUnrecoverable"
+    },
+
+    "WorkflowFailedUnrecoverable": {
+      "Type": "Fail",
+      "Error": "UnrecoverableError",
+      "Cause": "An unrecoverable error occurred during workflow execution"
+    }
+  }
+}
